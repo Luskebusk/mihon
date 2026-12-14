@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.ui.reader.viewer.pager
 
 import android.graphics.PointF
+import android.util.LruCache
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -21,6 +22,7 @@ import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation.NavigationRegion
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
+import okio.ByteString
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.injectLazy
 import kotlin.math.min
@@ -55,6 +57,14 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      * Currently active item. It can be a chapter page or a chapter transition.
      */
     private var currentPage: Any? = null
+
+    /**
+     * Recently stitched pages (see "Merge split pages") as encoded images, so going back to one
+     * doesn't have to decode, stitch and encode both halves again. Bounded by total byte size.
+     */
+    val mergedPageCache = object : LruCache<ReaderPage, ByteString>(MERGED_PAGE_CACHE_BYTES) {
+        override fun sizeOf(key: ReaderPage, value: ByteString): Int = value.size
+    }
 
     /**
      * Viewer chapters to set when the pager enters idle mode. Otherwise, if the view was settling
@@ -225,7 +235,13 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     private fun onReaderPageSelected(page: ReaderPage, allowPreload: Boolean, forward: Boolean) {
         val pages = page.chapter.pages ?: return
         logcat { "onReaderPageSelected: ${page.number}/${pages.size}" }
-        activity.onPageSelected(page)
+        // A merged page also shows the page stitched below it, so progress is reported for that
+        // one. Otherwise a chapter ending on a merged page would stop one page short of the end
+        // and never be marked as read.
+        val progressPage = page.mergePartner
+            ?.takeIf { config.mergeSplitPages && page !is InsertPage }
+            ?: page
+        activity.onPageSelected(progressPage)
 
         // Notify holder of page change
         getPageHolder(page)?.onPageSelected(forward)
@@ -299,7 +315,11 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      * Tells this viewer to move to the given [page].
      */
     override fun moveToPage(page: ReaderPage) {
-        val position = adapter.items.indexOf(page)
+        var position = adapter.items.indexOf(page)
+        if (position == -1) {
+            // The page is stitched onto the previous one, which is shown in its place
+            position = page.mergedInto?.let(adapter.items::indexOf) ?: -1
+        }
         if (position != -1) {
             val currentPosition = pager.currentItem
             pager.setCurrentItem(position, true)
@@ -450,15 +470,41 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     }
 
     /**
-     * Removes [stripPage] from the adapter after a runtime merge (online chapters).
-     * Already called from the UI thread (inside withUIContext in PagerPageHolder.setImage),
-     * so the adapter is updated directly without an extra runOnUiThread dispatch.
+     * Called on the UI thread once [page] is displayed stitched together with [stripPage]
+     * (see "Merge split pages"). Removes the now redundant [stripPage] from the adapter.
      */
-    fun onStripMerged(stripPage: ReaderPage) {
-        adapter.onStripMerged(stripPage)
+    fun onStripMerged(page: ReaderPage, stripPage: ReaderPage) {
+        val wasOnStrip = adapter.items.getOrNull(pager.currentItem) === stripPage
+        val removed = adapter.onStripMerged(stripPage)
+
+        if (wasOnStrip) {
+            // The page being viewed just became part of the previous one, stay on its content
+            // instead of falling through to whatever comes after it.
+            val position = adapter.items.indexOf(page)
+            if (position != -1 && position != pager.currentItem) {
+                pager.setCurrentItem(position, false)
+                return
+            }
+        }
+
+        if (removed && adapter.items.getOrNull(pager.currentItem) === page) {
+            // The visible page now also covers the strip's page number. Report it again so the
+            // reading progress counts the strip as read; without this the chapter's last page
+            // would never be reached when it's merged.
+            activity.onPageSelected(stripPage)
+        }
+    }
+
+    /**
+     * Called on the UI thread when stitching [page] with [stripPage] failed.
+     */
+    fun onMergeFailed(page: ReaderPage, stripPage: ReaderPage) {
+        adapter.onMergeFailed(page, stripPage)
     }
 
     private fun cleanupPageSplit() {
         adapter.cleanupPageSplit()
     }
 }
+
+private const val MERGED_PAGE_CACHE_BYTES = 24 * 1024 * 1024

@@ -6,6 +6,7 @@ import eu.kanade.tachiyomi.data.download.DownloadProvider
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
+import eu.kanade.tachiyomi.ui.reader.viewer.pager.SplitPageMerger
 import mihon.core.archive.archiveReader
 import mihon.core.archive.epubReader
 import tachiyomi.core.common.i18n.stringResource
@@ -26,6 +27,7 @@ class ChapterLoader(
     private val downloadProvider: DownloadProvider,
     private val manga: Manga,
     private val source: Source,
+    private val shouldMergeSplitPages: () -> Boolean = { false },
 ) {
 
     /**
@@ -55,6 +57,12 @@ class ChapterLoader(
                 // otherwise use the requested page.
                 if (!chapter.chapter.read) {
                     chapter.requestedPage = chapter.chapter.last_page_read
+                }
+
+                // Pair up split pages whose images are already on disk before the viewer gets
+                // them, so they're shown merged from the start and nothing is read on the main thread
+                if (shouldMergeSplitPages()) {
+                    SplitPageMerger.preprocess(pages)
                 }
 
                 chapter.state = ReaderChapter.State.Loaded(pages)

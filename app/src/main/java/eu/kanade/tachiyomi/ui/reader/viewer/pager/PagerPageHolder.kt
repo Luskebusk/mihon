@@ -145,19 +145,26 @@ class PagerPageHolder(
     }
 
     /**
-     * Tracks a page that was consumed as a merge partner at render time (online chapters).
-     * Set by [detectAndMergeAtRuntime] inside [process], read and cleared in [setImage] after
-     * the image is displayed so that [PagerViewer.onStripMerged] is called only once the current
-     * page is already on-screen — preventing the flash caused by an early notifyDataSetChanged().
+     * Partner page that was stitched below this one by [process] (see "Merge split pages").
+     * Read and cleared in [setImage] after the image is displayed so that
+     * [PagerViewer.onStripMerged] is called only once the merged page is already on-screen,
+     * preventing the flash caused by an early notifyDataSetChanged().
      */
     @Volatile
     private var pageConsumedByMerge: ReaderPage? = null
 
     /**
+     * Partner page that [process] failed to stitch with this one; reported to the viewer by
+     * [setImage] so it can be shown on its own again.
+     */
+    @Volatile
+    private var pageFailedToMerge: ReaderPage? = null
+
+    /**
      * Potential merge partner whose image hadn't been downloaded yet when this page was rendered
-     * (online chapters). Set by [detectAndMergeAtRuntime], consumed by [setImage] which launches
+     * (online chapters). Set by [process], consumed by [setImage] which launches
      * [mergeWhenPartnerReady] to load the partner in the background and re-render merged once
-     * it's available — without any user interaction.
+     * it's available, without any user interaction.
      */
     @Volatile
     private var pendingMergePartner: ReaderPage? = null
@@ -173,6 +180,7 @@ class PagerPageHolder(
     private suspend fun setImage() {
         progressIndicator?.setProgress(0)
         pageConsumedByMerge = null
+        pageFailedToMerge = null
         pendingMergePartner = null
 
         val streamFn = page.stream ?: return
@@ -204,12 +212,15 @@ class PagerPageHolder(
                     pageBackground = background
                 }
                 removeErrorLayout()
-                // Remove the consumed partner page from the adapter now that the current page's
-                // image is already displayed — this avoids the flash that occurred when
-                // notifyDataSetChanged() was triggered before setImage() in the old code.
+                // Remove the consumed partner page from the adapter now that the merged image
+                // is already displayed, which avoids a flash from notifyDataSetChanged().
                 pageConsumedByMerge?.let {
-                    viewer.onStripMerged(it)
                     pageConsumedByMerge = null
+                    viewer.onStripMerged(page, it)
+                }
+                pageFailedToMerge?.let {
+                    pageFailedToMerge = null
+                    viewer.onMergeFailed(page, it)
                 }
                 // Partner page wasn't downloaded yet — load it in the background and
                 // re-render merged as soon as it's available.
@@ -258,102 +269,69 @@ class PagerPageHolder(
     }
 
     /**
-     * Merges this page with its merge partner.
+     * Stitches this page with the page that follows it if [SplitPageMerger] decides they are two
+     * halves of the same page.
      *
-     * If [ReaderPage.mergePartner] was pre-identified (during chapter loading for downloaded
-     * chapters, or by a previous runtime detection), uses it directly.  Otherwise falls back to
-     * runtime detection for online chapters whose streams were not available at chapter-load time.
+     * If the potential partner hasn't been downloaded yet, it is stored in [pendingMergePartner]
+     * so [setImage] can wait for it in the background and re-render merged when it's ready.
      *
      * Returns null if the page should not be merged (caller falls through to normal rendering).
      */
     private fun mergeWithPartner(page: ReaderPage, imageSource: BufferedSource): BufferedSource? {
-        // Fast path: merge partner already identified.
-        page.mergePartner?.let { partner ->
-            val partnerStream = partner.stream ?: return null
-            return try {
+        val partner = when (val result = SplitPageMerger.resolve(page)) {
+            is SplitPageMerger.Result.Merge -> result.partner
+            is SplitPageMerger.Result.Pending -> {
+                pendingMergePartner = result.partner
+                return null
+            }
+            SplitPageMerger.Result.None -> return null
+        }
+
+        viewer.mergedPageCache[page]?.let {
+            pageConsumedByMerge = partner
+            return Buffer().write(it)
+        }
+
+        val merged = try {
+            // Peek so the original image is still intact if stitching fails
+            partner.stream?.let { partnerStream ->
                 val partnerSource = partnerStream().use { Buffer().readFrom(it) }
-                // Remove the partner from the adapter after display in case it is still present
-                // (runtime merges); no-op when it was already removed at preprocessing time.
-                pageConsumedByMerge = partner
-                ImageUtil.mergeVertically(imageSource, partnerSource)
-            } catch (e: Exception) {
-                logcat(LogPriority.ERROR, e) { "Failed to merge with pre-assigned partner page" }
-                null
+                ImageUtil.mergeVertically(imageSource.peek(), partnerSource)
             }
-        }
-
-        // Known non-merge page — skip detection entirely.
-        if (page.mergeChecked) return null
-
-        // Slow path: runtime detection for online chapters.
-        return detectAndMergeAtRuntime(page, imageSource)
-    }
-
-    /**
-     * Runtime merge detection for online chapters where streams weren't available during
-     * preprocessing in [PagerViewerAdapter].
-     *
-     * On success, sets [ReaderPage.mergePartner] on this page and stores the consumed partner
-     * in [pageConsumedByMerge]; [setImage] will call [PagerViewer.onStripMerged] after the
-     * current page's image is displayed to avoid adapter-mutation-induced flashing.
-     *
-     * If the potential partner hasn't been downloaded yet, stores it in [pendingMergePartner]
-     * so [setImage] can load it in the background and re-render merged when it's ready.
-     */
-    private fun detectAndMergeAtRuntime(page: ReaderPage, imageSource: BufferedSource): BufferedSource? {
-        val pages = page.chapter.pages ?: return null
-        val pageIndex = pages.indexOf(page)
-        if (pageIndex < 0) return null
-        val nextPage = pages.getOrNull(pageIndex + 1)
-        if (nextPage == null) {
-            page.mergeChecked = true
-            return null
-        }
-
-        val nextStream = nextPage.stream
-        if (nextStream == null) {
-            // Partner not downloaded yet — quickly check if this page could be a merge top-half
-            // (non-square); if so, defer the merge until the partner is available.
-            val (width, height) = ImageUtil.getImageDimensions(imageSource) ?: return null
-            if (width == height) {
-                page.mergeChecked = true
-            } else {
-                pendingMergePartner = nextPage
-            }
-            return null
-        }
-
-        return try {
-            val nextSource = nextStream().use { Buffer().readFrom(it) }
-            val qualifies = ImageUtil.shouldMergeSplitPages(imageSource, nextSource)
-            page.mergeChecked = true
-            if (!qualifies) return null
-            page.mergePartner = nextPage
-            pageConsumedByMerge = nextPage
-            ImageUtil.mergeVertically(imageSource, nextSource)
         } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e) { "Failed runtime merge detection" }
+            logcat(LogPriority.ERROR, e) { "Failed to read merge partner page" }
             null
         }
+
+        if (merged == null) {
+            // Show both pages on their own instead of losing the partner's content
+            SplitPageMerger.unmerge(page)
+            pageFailedToMerge = partner
+            return null
+        }
+
+        viewer.mergedPageCache.put(page, merged.snapshot())
+        pageConsumedByMerge = partner
+        return merged
     }
 
     /**
      * Requests [partner] to be loaded (it is usually already queued by the preloader), waits for
-     * it to become ready, then re-runs [setImage] — which now finds the partner's stream available
-     * and renders the merged image. The partner page is removed from the adapter afterwards.
+     * it to become ready, then checks whether the two pages belong together. Only if they do is
+     * [setImage] run again to show the stitched page, so ordinary pages aren't reloaded (which
+     * would reset their zoom) every time the page after them finishes downloading.
      */
     private suspend fun mergeWhenPartnerReady(partner: ReaderPage) {
         val loader = page.chapter.pageLoader ?: return
         supervisorScope {
             val partnerLoadJob = launchIO { loader.loadPage(partner) }
-            val state = partner.statusFlow.first { it == Page.State.Ready || it is Page.State.Error }
+            // Keeps waiting through errors, so a partner that only loads after a retry still merges
+            partner.statusFlow.first { it == Page.State.Ready && partner.stream != null }
             partnerLoadJob.cancel()
-            if (state != Page.State.Ready || partner.stream == null) {
-                // Partner failed to load — don't retry forever; the page stays unmerged.
-                page.mergeChecked = true
-                return@supervisorScope
+            val shouldMerge = withIOContext { SplitPageMerger.resolve(page) is SplitPageMerger.Result.Merge }
+            if (shouldMerge) {
+                setImage()
             }
-            setImage()
         }
     }
 

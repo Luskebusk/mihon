@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -220,8 +221,12 @@ object ImageUtil {
      *         or null if the image cannot be decoded.
      */
     fun getContentBounds(imageSource: BufferedSource, threshold: Int = 40): Rect? {
-        val sampleSize = 4
-        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        // Only row brightness matters here, so decode a heavily downsampled, low-depth bitmap.
+        val sampleSize = 8
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
         val bitmap = BitmapFactory.decodeStream(imageSource.peek().inputStream(), null, options) ?: return null
         val width = bitmap.width
         val height = bitmap.height
@@ -231,10 +236,10 @@ object ImageUtil {
         val rowPixels = IntArray(width)
 
         // Scan from top to find first non-black row; read entire rows with getPixels() for efficiency,
-        // then sample every 4th pixel within the row.
+        // then sample every 2nd pixel within the row.
         outer@ for (y in 0 until height) {
             bitmap.getPixels(rowPixels, 0, width, 0, y, width, 1)
-            for (x in rowPixels.indices step 4) {
+            for (x in rowPixels.indices step 2) {
                 val pixel = rowPixels[x]
                 if (Color.red(pixel) > threshold || Color.green(pixel) > threshold || Color.blue(pixel) > threshold) {
                     top = y
@@ -246,7 +251,7 @@ object ImageUtil {
         // Scan from bottom to find last non-black row.
         outer@ for (y in height - 1 downTo top) {
             bitmap.getPixels(rowPixels, 0, width, 0, y, width, 1)
-            for (x in rowPixels.indices step 4) {
+            for (x in rowPixels.indices step 2) {
                 val pixel = rowPixels[x]
                 if (Color.red(pixel) > threshold || Color.green(pixel) > threshold || Color.blue(pixel) > threshold) {
                     bottom = y
@@ -284,6 +289,14 @@ object ImageUtil {
 
         val (bottomWidth, bottomHeight) = getImageDimensions(bottomSource) ?: return false
 
+        // Widths must be approximately equal (within 10%). Checked first because it only needs
+        // the image headers, which rules out most pairs before any pixel data is decoded.
+        val widthRatio = width.toFloat() / bottomWidth
+        if (widthRatio !in 0.9f..1.1f) return false
+
+        // Animated images can't be stitched without losing their animation.
+        if (isAnimatedAndSupported(topSource) || isAnimatedAndSupported(bottomSource)) return false
+
         // Bottom page must meet the minimum aspect ratio threshold.
         // Fall back to content-bounds check to handle pages with large black padding.
         if (bottomWidth.toFloat() / bottomHeight <= minBottomAspectRatio) {
@@ -293,36 +306,58 @@ object ImageUtil {
             }
         }
 
-        // Widths must be approximately equal (within 10%).
-        val widthRatio = width.toFloat() / bottomWidth
-        return widthRatio in 0.9f..1.1f
+        return true
     }
 
     /**
      * Merge two images vertically (top image above, bottom image below).
      * Used to stitch split manga pages back together.
+     *
+     * The bottom image is scaled to the top image's width when they differ slightly, so the
+     * stitched page has no empty gap along one edge.
+     *
+     * @return the stitched image, or null if either image could not be decoded or there isn't
+     *         enough memory, in which case the caller should show the pages unmerged.
      */
-    fun mergeVertically(topSource: BufferedSource, bottomSource: BufferedSource): BufferedSource {
-        val topBitmap = BitmapFactory.decodeStream(topSource.inputStream())
-        val bottomBitmap = BitmapFactory.decodeStream(bottomSource.inputStream())
+    fun mergeVertically(topSource: BufferedSource, bottomSource: BufferedSource): Buffer? {
+        val bitmaps = mutableListOf<Bitmap>()
+        return try {
+            val top = BitmapFactory.decodeStream(topSource.inputStream()) ?: return null
+            bitmaps += top
+            val bottom = BitmapFactory.decodeStream(bottomSource.inputStream()) ?: return null
+            bitmaps += bottom
 
-        val width = max(topBitmap.width, bottomBitmap.width)
-        val height = topBitmap.height + bottomBitmap.height
+            val width = top.width
+            val sameWidth = bottom.width == width
+            val bottomHeight = if (sameWidth) {
+                bottom.height
+            } else {
+                (bottom.height.toLong() * width / bottom.width).toInt().coerceAtLeast(1)
+            }
+            val height = top.height + bottomHeight
 
-        val result = createBitmap(width, height)
-        result.applyCanvas {
-            drawBitmap(topBitmap, 0f, 0f, null)
-            drawBitmap(bottomBitmap, 0f, topBitmap.height.toFloat(), null)
+            val merged = createBitmap(width, height)
+            bitmaps += merged
+            merged.applyCanvas {
+                drawBitmap(top, 0f, 0f, null)
+                if (sameWidth) {
+                    drawBitmap(bottom, 0f, top.height.toFloat(), null)
+                } else {
+                    drawBitmap(bottom, null, Rect(0, top.height, width, height), Paint(Paint.FILTER_BITMAP_FLAG))
+                }
+            }
+
+            val output = Buffer()
+            if (merged.compress(Bitmap.CompressFormat.JPEG, 90, output.outputStream())) output else null
+        } catch (e: OutOfMemoryError) {
+            logcat(LogPriority.WARN) { "Not enough memory to merge split pages" }
+            null
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e) { "Failed to merge split pages" }
+            null
+        } finally {
+            bitmaps.forEach { it.recycle() }
         }
-
-        topBitmap.recycle()
-        bottomBitmap.recycle()
-
-        val output = Buffer()
-        result.compress(Bitmap.CompressFormat.JPEG, 90, output.outputStream())
-        result.recycle()
-
-        return output
     }
 
     /**

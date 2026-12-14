@@ -310,7 +310,8 @@ dependencies {
 
     // UI libraries
     implementation(libs.material)
-    implementation(libs.flexibleAdapter)
+    // Vendored: JitPack can no longer build this artifact, so it can't be downloaded anymore
+    implementation(files("libs/flexible-adapter-c8013533.aar"))
     implementation(libs.photoView)
     implementation(libs.directionalViewPager) {
         exclude(group = "androidx.viewpager", module = "viewpager")
