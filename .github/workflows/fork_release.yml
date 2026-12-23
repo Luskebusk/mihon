@@ -1,14 +1,21 @@
 name: Fork release
 
-# Builds, signs and publishes a release of this fork whenever a fork tag is pushed, for example
+# Builds, signs and publishes a release of this fork whenever app changes land on main, or when
+# started by hand from the Actions tab. Releases are numbered automatically, for example
 # v0.20.1-luskebusk.2. The signing key is provided by repository secrets.
 on:
   push:
-    tags:
-      - v*-luskebusk.*
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - '.github/**'
+      - 'fastlane/**'
+  workflow_dispatch:
 
+# One at a time, so that two releases never get the same number
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 permissions:
@@ -21,7 +28,7 @@ env:
 
 jobs:
   release:
-    if: github.repository == 'Luskebusk/mihon'
+    if: github.repository == 'Luskebusk/mihon' && github.ref == 'refs/heads/main'
     name: Build and publish
     runs-on: 'ubuntu-24.04'
     permissions:
@@ -33,6 +40,21 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Pick release number
+        id: release
+        run: |
+          set -euo pipefail
+
+          version="$(sed -n 's/^ *versionName = "\(.*\)"$/\1/p' app/build.gradle.kts)"
+          [[ "$version" =~ ^[0-9.]+$ ]]
+          last="$(git tag --list "v$version-luskebusk.*" | sed 's/.*\.//' | sort -n | tail -n 1)"
+          number=$((${last:-0} + 1))
+          {
+            echo "tag=v$version-luskebusk.$number"
+            echo "title=Mihon $version (Luskebusk fork) r$number"
+            echo "file=mihon-luskebusk-$version-r$number"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK
         uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
@@ -72,17 +94,13 @@ jobs:
 
       - name: Collect APKs
         env:
-          TAG: ${{ github.ref_name }}
+          FILE: ${{ steps.release.outputs.file }}
         run: |
           set -euo pipefail
 
-          # v0.20.1-luskebusk.2 -> 0.20.1-r2
-          version="${TAG#v}"
-          version="${version/-luskebusk./-r}"
-
           mkdir release
           for abi in universal arm64-v8a armeabi-v7a x86 x86_64; do
-            cp "app/build/outputs/apk/release/app-$abi-release.apk" "release/mihon-luskebusk-$version-$abi.apk"
+            cp "app/build/outputs/apk/release/app-$abi-release.apk" "release/$FILE-$abi.apk"
           done
 
           apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
@@ -96,10 +114,11 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.release.outputs.tag }}
+          TITLE: ${{ steps.release.outputs.title }}
         run: |
           gh release create "$TAG" release/*.apk \
             --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --title "Mihon ${TAG#v}" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
             --generate-notes
