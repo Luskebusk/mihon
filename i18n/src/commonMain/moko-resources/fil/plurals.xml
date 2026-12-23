@@ -53,7 +53,7 @@
         <item quantity="other">Susunod na %d hindi pa nababasang kabanata</item>
     </plurals>
     <plurals name="download_amount">
-        <item quantity="one">Sunod na kabanata</item>
+        <item quantity="one">Sunod %d na kabanata</item>
         <item quantity="other">Susunod na %d mga kabanata</item>
     </plurals>
     <plurals name="missing_chapters">
@@ -85,11 +85,31 @@
         <item quantity="other">Kopyahin ang %1$d na mga entry?</item>
     </plurals>
     <plurals name="migrationListScreen.migrateDialog.skipText">
-        <item quantity="one">Isang entry ang nilaktawan</item>
+        <item quantity="one">Isang %1$d na entry ang nilaktawan</item>
         <item quantity="other">%1$d na mga entry ang nilaktawan</item>
     </plurals>
     <plurals name="notification_update_error">
         <item quantity="one">%1$d na update ay nabigo</item>
         <item quantity="other">%1$d na mga update ay nabigo</item>
+    </plurals>
+    <plurals name="auto_scroll_interval">
+        <item quantity="one">%1$d segundo bawat screen</item>
+        <item quantity="other">%1$d mga segundo bawat screen</item>
+    </plurals>
+    <plurals name="auto_flip_interval">
+        <item quantity="one">%1$d segundo bawat pahina</item>
+        <item quantity="other">%1$d mga segundo bawat pahina</item>
+    </plurals>
+    <plurals name="cache_deleted">
+        <item quantity="one">Na-clear ang cache, %1$d file ang nabura</item>
+        <item quantity="other">Na-clear ang cache, %1$d na file ang nabura</item>
+    </plurals>
+    <plurals name="notification_chapters_single_and_more">
+        <item quantity="one">Kabanata %1$s at %2$d iba pa</item>
+        <item quantity="other">Mga kabanatang %1$s at %2$d iba pa</item>
+    </plurals>
+    <plurals name="clear_database_source_item_count">
+        <item quantity="one">%1$d na entry na wala sa aklatan sa database</item>
+        <item quantity="other">%1$d na mga entry na wala sa aklatan sa database</item>
     </plurals>
 </resources>
