@@ -48,7 +48,7 @@ internal fun ColumnScope.GeneralPage(viewModel: ReaderSettingsViewModel) {
     val flashColor by flashColorPref.collectAsState()
 
     SettingsChipRow(MR.strings.pref_reader_theme) {
-        themes.map { (labelRes, value) ->
+        themes.forEach { (labelRes, value) ->
             FilterChip(
                 selected = readerTheme == value,
                 onClick = { viewModel.preferences.readerTheme.set(value) },
@@ -132,10 +132,14 @@ internal fun ColumnScope.GeneralPage(viewModel: ReaderSettingsViewModel) {
         pref = viewModel.preferences.pageTransitions,
     )
 
-    CheckboxItem(
-        label = stringResource(MR.strings.pref_merge_split_pages),
-        pref = viewModel.preferences.mergeSplitPages,
-    )
+    // Only the standard renderer can stitch pages
+    val isWebGpu by viewModel.isWebGpu.collectAsState()
+    if (!isWebGpu) {
+        CheckboxItem(
+            label = stringResource(MR.strings.pref_merge_split_pages),
+            pref = viewModel.preferences.mergeSplitPages,
+        )
+    }
 
     CheckboxItem(
         label = stringResource(MR.strings.pref_flash_page),
@@ -161,7 +165,7 @@ internal fun ColumnScope.GeneralPage(viewModel: ReaderSettingsViewModel) {
             pillColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         )
         SettingsChipRow(MR.strings.pref_flash_with) {
-            flashColors.map { (labelRes, value) ->
+            flashColors.forEach { (labelRes, value) ->
                 FilterChip(
                     selected = flashColor == value,
                     onClick = { flashColorPref.set(value) },
