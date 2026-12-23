@@ -145,32 +145,32 @@ class PagerPageHolder(
     }
 
     /**
-     * Partner page that was stitched below this one by [process] (see "Merge split pages").
-     * Read and cleared in [setImage] after the image is displayed so that
-     * [PagerViewer.onStripMerged] is called only once the merged page is already on-screen,
-     * preventing the flash caused by an early notifyDataSetChanged().
+     * Pages that were stitched below this one by [process] (see "Merge split pages").
+     * Read in [renderImage] after the image is displayed so that [PagerViewer.onStripsMerged] is
+     * called only once the merged page is already on-screen, preventing the flash caused by an
+     * early notifyDataSetChanged().
      */
     @Volatile
-    private var pageConsumedByMerge: ReaderPage? = null
+    private var mergedStrips: List<ReaderPage> = emptyList()
 
     /**
-     * Partner page that [process] failed to stitch with this one; reported to the viewer by
-     * [setImage] so it can be shown on its own again.
+     * Pages that [process] failed to stitch with this one; reported to the viewer by [renderImage]
+     * so they can be shown on their own again.
      */
     @Volatile
-    private var pageFailedToMerge: ReaderPage? = null
+    private var failedStrips: List<ReaderPage> = emptyList()
 
     /**
-     * Potential merge partner whose image hadn't been downloaded yet when this page was rendered
-     * (online chapters). Set by [process], consumed by [setImage] which launches
-     * [mergeWhenPartnerReady] to load the partner in the background and re-render merged once
-     * it's available, without any user interaction.
+     * Page that could continue this one but whose image hadn't been downloaded yet when this page
+     * was rendered (online chapters). Set by [process], consumed by [setImage] which launches
+     * [mergeWhenReady] to load it in the background and re-render merged once it's available,
+     * without any user interaction.
      */
     @Volatile
-    private var pendingMergePartner: ReaderPage? = null
+    private var pendingStrip: ReaderPage? = null
 
     /**
-     * Job that waits for a pending merge partner to finish downloading (see [mergeWhenPartnerReady]).
+     * Job that waits for pending strips to finish downloading (see [mergeWhenReady]).
      */
     private var mergeJob: Job? = null
 
@@ -178,10 +178,22 @@ class PagerPageHolder(
      * Called when the page is ready.
      */
     private suspend fun setImage() {
+        mergeJob?.cancel()
+        mergeJob = null
+        renderImage()
+        pendingStrip?.let { strip ->
+            mergeJob = scope.launch { mergeWhenReady(strip) }
+        }
+    }
+
+    /**
+     * Displays the page's image, stitched with the ones following it if they belong together.
+     */
+    private suspend fun renderImage() {
         progressIndicator?.setProgress(0)
-        pageConsumedByMerge = null
-        pageFailedToMerge = null
-        pendingMergePartner = null
+        mergedStrips = emptyList()
+        failedStrips = emptyList()
+        pendingStrip = null
 
         val streamFn = page.stream ?: return
 
@@ -212,22 +224,13 @@ class PagerPageHolder(
                     pageBackground = background
                 }
                 removeErrorLayout()
-                // Remove the consumed partner page from the adapter now that the merged image
-                // is already displayed, which avoids a flash from notifyDataSetChanged().
-                pageConsumedByMerge?.let {
-                    pageConsumedByMerge = null
-                    viewer.onStripMerged(page, it)
+                // Remove the stitched pages from the adapter now that the merged image is already
+                // displayed, which avoids a flash from notifyDataSetChanged().
+                if (mergedStrips.isNotEmpty()) {
+                    viewer.onStripsMerged(page, mergedStrips)
                 }
-                pageFailedToMerge?.let {
-                    pageFailedToMerge = null
-                    viewer.onMergeFailed(page, it)
-                }
-                // Partner page wasn't downloaded yet — load it in the background and
-                // re-render merged as soon as it's available.
-                pendingMergePartner?.let {
-                    pendingMergePartner = null
-                    mergeJob?.cancel()
-                    mergeJob = scope.launch { mergeWhenPartnerReady(it) }
+                if (failedStrips.isNotEmpty()) {
+                    viewer.onMergeFailed(page, failedStrips)
                 }
             }
         } catch (e: Throwable) {
@@ -239,10 +242,10 @@ class PagerPageHolder(
     }
 
     private fun process(page: ReaderPage, imageSource: BufferedSource): BufferedSource {
-        // Merge with pre-identified partner page (set during chapter loading in PagerViewerAdapter),
-        // or fall back to runtime detection for online chapters whose streams weren't available yet.
+        // Merge with the strips found while the chapter was loading, or fall back to runtime
+        // detection for online chapters whose streams weren't available yet.
         if (viewer.config.mergeSplitPages && page !is InsertPage) {
-            val merged = mergeWithPartner(page, imageSource)
+            val merged = mergeWithStrips(page, imageSource)
             if (merged != null) return merged
         }
 
@@ -269,69 +272,72 @@ class PagerPageHolder(
     }
 
     /**
-     * Stitches this page with the page that follows it if [SplitPageMerger] decides they are two
-     * halves of the same page.
+     * Stitches this page with the pages following it that [SplitPageMerger] decides are parts of
+     * the same page.
      *
-     * If the potential partner hasn't been downloaded yet, it is stored in [pendingMergePartner]
-     * so [setImage] can wait for it in the background and re-render merged when it's ready.
+     * If the next potential strip hasn't been downloaded yet, it is stored in [pendingStrip] so
+     * [setImage] can wait for it in the background and re-render when it's ready.
      *
      * Returns null if the page should not be merged (caller falls through to normal rendering).
      */
-    private fun mergeWithPartner(page: ReaderPage, imageSource: BufferedSource): BufferedSource? {
-        val partner = when (val result = SplitPageMerger.resolve(page)) {
-            is SplitPageMerger.Result.Merge -> result.partner
-            is SplitPageMerger.Result.Pending -> {
-                pendingMergePartner = result.partner
-                return null
-            }
-            SplitPageMerger.Result.None -> return null
-        }
+    private fun mergeWithStrips(page: ReaderPage, imageSource: BufferedSource): BufferedSource? {
+        val (strips, pending) = SplitPageMerger.resolve(page)
+        pendingStrip = pending
+        if (strips.isEmpty()) return null
 
-        viewer.mergedPageCache[page]?.let {
-            pageConsumedByMerge = partner
+        val cacheKey = listOf(page) + strips
+        viewer.mergedPageCache[cacheKey]?.let {
+            mergedStrips = strips
             return Buffer().write(it)
         }
 
         val merged = try {
-            // Peek so the original image is still intact if stitching fails
-            partner.stream?.let { partnerStream ->
-                val partnerSource = partnerStream().use { Buffer().readFrom(it) }
-                ImageUtil.mergeVertically(imageSource.peek(), partnerSource)
+            val stripSources = strips.map { strip ->
+                val stream = checkNotNull(strip.stream) { "Page ${strip.number} has no image" }
+                stream().use { Buffer().readFrom(it) }
             }
+            // Peek so the original image is still intact if stitching fails
+            ImageUtil.mergeVertically(listOf(imageSource.peek()) + stripSources)
         } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e) { "Failed to read merge partner page" }
+            logcat(LogPriority.ERROR, e) { "Failed to read split page" }
             null
         }
 
         if (merged == null) {
-            // Show both pages on their own instead of losing the partner's content
+            // Show all pages on their own instead of losing the strips' content
             SplitPageMerger.unmerge(page)
-            pageFailedToMerge = partner
+            pendingStrip = null
+            failedStrips = strips
             return null
         }
 
-        viewer.mergedPageCache.put(page, merged.snapshot())
-        pageConsumedByMerge = partner
+        viewer.mergedPageCache.put(cacheKey, merged.snapshot())
+        mergedStrips = strips
         return merged
     }
 
     /**
-     * Requests [partner] to be loaded (it is usually already queued by the preloader), waits for
-     * it to become ready, then checks whether the two pages belong together. Only if they do is
-     * [setImage] run again to show the stitched page, so ordinary pages aren't reloaded (which
-     * would reset their zoom) every time the page after them finishes downloading.
+     * Requests [strip] to be loaded (it is usually already queued by the preloader), waits for it
+     * to become ready, then checks whether it belongs to this page, and continues with the page
+     * after it if so. Only if it does is [renderImage] run again to show the stitched page, so
+     * ordinary pages aren't reloaded (which would reset their zoom) every time the page after them
+     * finishes downloading.
      */
-    private suspend fun mergeWhenPartnerReady(partner: ReaderPage) {
+    private suspend fun mergeWhenReady(strip: ReaderPage) {
         val loader = page.chapter.pageLoader ?: return
-        supervisorScope {
-            val partnerLoadJob = launchIO { loader.loadPage(partner) }
-            // Keeps waiting through errors, so a partner that only loads after a retry still merges
-            partner.statusFlow.first { it == Page.State.Ready && partner.stream != null }
-            partnerLoadJob.cancel()
-            val shouldMerge = withIOContext { SplitPageMerger.resolve(page) is SplitPageMerger.Result.Merge }
-            if (shouldMerge) {
-                setImage()
+        var next: ReaderPage? = strip
+        while (next != null) {
+            val current: ReaderPage = next
+            supervisorScope {
+                val stripLoadJob = launchIO { loader.loadPage(current) }
+                // Keeps waiting through errors, so a strip that only loads after a retry still merges
+                current.statusFlow.first { it == Page.State.Ready && current.stream != null }
+                stripLoadJob.cancel()
             }
+            val resolution = withIOContext { SplitPageMerger.resolve(page) }
+            if (resolution.strips.isEmpty() || resolution.strips == mergedStrips) return
+            renderImage()
+            next = pendingStrip
         }
     }
 

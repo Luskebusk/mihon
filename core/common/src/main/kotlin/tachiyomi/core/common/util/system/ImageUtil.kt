@@ -267,83 +267,143 @@ object ImageUtil {
     }
 
     /**
-     * Determines whether two consecutive pages should be merged vertically (the "Merge split
-     * pages" feature). Two paths qualify:
-     *  - PATH 1: a portrait page followed by a wide sliver strip (aspect ratio > 1.5)
-     *  - PATH 2: a landscape strip followed by another landscape strip (aspect ratio > 1.0)
-     * Falls back to a content-bounds check for bottom pages with large black padding, and
-     * requires both pages to have approximately equal widths (within 10%).
+     * Whether more strips could follow the images in [group], going by their sizes.
      *
-     * Only reads image headers unless the content-bounds fallback is needed, so it is cheap
-     * to call even with streaming sources.
+     * @return null if an image could not be read.
      */
-    fun shouldMergeSplitPages(topSource: BufferedSource, bottomSource: BufferedSource): Boolean {
-        val (width, height) = getImageDimensions(topSource) ?: return false
-        val aspectRatio = width.toFloat() / height
-
-        val minBottomAspectRatio = when {
-            aspectRatio < 1.0f -> 1.5f // PATH 1: portrait → next must be a wide strip
-            aspectRatio > 1.0f -> 1.0f // PATH 2: landscape → next must also be landscape
-            else -> return false // Exactly square — skip
-        }
-
-        val (bottomWidth, bottomHeight) = getImageDimensions(bottomSource) ?: return false
-
-        // Widths must be approximately equal (within 10%). Checked first because it only needs
-        // the image headers, which rules out most pairs before any pixel data is decoded.
-        val widthRatio = width.toFloat() / bottomWidth
-        if (widthRatio !in 0.9f..1.1f) return false
-
-        // Animated images can't be stitched without losing their animation.
-        if (isAnimatedAndSupported(topSource) || isAnimatedAndSupported(bottomSource)) return false
-
-        // Bottom page must meet the minimum aspect ratio threshold.
-        // Fall back to content-bounds check to handle pages with large black padding.
-        if (bottomWidth.toFloat() / bottomHeight <= minBottomAspectRatio) {
-            val effectiveHeight = getContentBounds(bottomSource)?.height() ?: 0
-            if (effectiveHeight <= 0 || bottomWidth.toFloat() / effectiveHeight <= minBottomAspectRatio) {
-                return false
-            }
-        }
-
-        return true
+    fun canSplitPageGrow(group: List<BufferedSource>): Boolean? {
+        return SplitPageDetector.canGrow(splitPageRatios(group) ?: return null)
     }
 
     /**
-     * Merge two images vertically (top image above, bottom image below).
+     * Determines whether [next] continues the page that was split into the images in [group] (the
+     * "Merge split pages" feature). See [SplitPageDetector] for the rules.
+     *
+     * Only reads image headers unless the sizes allow the images to belong together, so it is
+     * cheap to call for regular pages even with streaming sources.
+     *
+     * @return null if an image could not be read.
+     */
+    fun continuesSplitPage(group: List<BufferedSource>, next: BufferedSource): Boolean? {
+        val (width, _) = getImageDimensions(group.first()) ?: return null
+        val (nextWidth, nextHeight) = getImageDimensions(next) ?: return null
+
+        // Widths must be approximately equal (within 10%). Checked first because it only needs
+        // the image headers, which rules out most images before any pixel data is decoded.
+        if (width.toFloat() / nextWidth !in 0.9f..1.1f) return false
+
+        val ratios = splitPageRatios(group) ?: return null
+        if (!SplitPageDetector.canGrow(ratios)) return false
+
+        // Animated images can't be stitched without losing their animation.
+        if (isAnimatedAndSupported(next) || group.any(::isAnimatedAndSupported)) return false
+
+        val nextRatio = stripRatio(next, nextWidth, nextHeight, SplitPageDetector.maxStripRatio(ratios.first()))
+        return SplitPageDetector.accepts(ratios, nextRatio) {
+            val above = getEdgeRows(group.last(), bottom = true)
+            val below = getEdgeRows(next, bottom = false)
+            if (above != null && below != null) {
+                SplitPageDetector.compareEdges(above, below)
+            } else {
+                SplitPageDetector.Seam.UNKNOWN
+            }
+        }
+    }
+
+    private fun splitPageRatios(group: List<BufferedSource>): List<Float>? {
+        val ratios = mutableListOf<Float>()
+        group.forEach { source ->
+            val (width, height) = getImageDimensions(source) ?: return null
+            ratios += if (ratios.isEmpty()) {
+                height.toFloat() / width
+            } else {
+                stripRatio(source, width, height, SplitPageDetector.maxStripRatio(ratios.first()))
+            }
+        }
+        return ratios
+    }
+
+    /**
+     * Height to width ratio of a strip. If it is too tall for one, large black padding is ignored.
+     */
+    private fun stripRatio(source: BufferedSource, width: Int, height: Int, maxRatio: Float): Float {
+        val ratio = height.toFloat() / width
+        if (ratio < maxRatio) return ratio
+        val contentHeight = getContentBounds(source)?.height() ?: 0
+        return if (contentHeight > 0) contentHeight.toFloat() / width else ratio
+    }
+
+    /**
+     * Reads the luminance of the first or last few pixel rows of an image.
+     *
+     * @return null if the image format doesn't support decoding a part of it.
+     */
+    private fun getEdgeRows(imageSource: BufferedSource, bottom: Boolean, rows: Int = 4): List<IntArray>? {
+        return try {
+            val decoder = getBitmapRegionDecoder(imageSource.peek().inputStream()) ?: return null
+            try {
+                val width = decoder.width
+                val height = decoder.height
+                val count = min(rows, height)
+                val top = if (bottom) height - count else 0
+                val bitmap = decoder.decodeRegion(Rect(0, top, width, top + count), null) ?: return null
+                val pixels = IntArray(width * count)
+                bitmap.getPixels(pixels, 0, width, 0, 0, width, count)
+                bitmap.recycle()
+                List(count) { y ->
+                    IntArray(width) { x ->
+                        val pixel = pixels[y * width + x]
+                        (Color.red(pixel) * 299 + Color.green(pixel) * 587 + Color.blue(pixel) * 114) / 1000
+                    }
+                }
+            } finally {
+                decoder.recycle()
+            }
+        } catch (e: Exception) {
+            logcat(LogPriority.WARN, e) { "Failed to read image edge" }
+            null
+        }
+    }
+
+    /**
+     * Merge images vertically, in the given order from top to bottom.
      * Used to stitch split manga pages back together.
      *
-     * The bottom image is scaled to the top image's width when they differ slightly, so the
-     * stitched page has no empty gap along one edge.
+     * Images are scaled to the first one's width when they differ slightly, so the stitched page
+     * has no empty gap along one edge.
      *
-     * @return the stitched image, or null if either image could not be decoded or there isn't
+     * @return the stitched image, or null if an image could not be decoded or there isn't
      *         enough memory, in which case the caller should show the pages unmerged.
      */
-    fun mergeVertically(topSource: BufferedSource, bottomSource: BufferedSource): Buffer? {
+    fun mergeVertically(sources: List<BufferedSource>): Buffer? {
         val bitmaps = mutableListOf<Bitmap>()
         return try {
-            val top = BitmapFactory.decodeStream(topSource.inputStream()) ?: return null
-            bitmaps += top
-            val bottom = BitmapFactory.decodeStream(bottomSource.inputStream()) ?: return null
-            bitmaps += bottom
-
-            val width = top.width
-            val sameWidth = bottom.width == width
-            val bottomHeight = if (sameWidth) {
-                bottom.height
-            } else {
-                (bottom.height.toLong() * width / bottom.width).toInt().coerceAtLeast(1)
+            sources.forEach { source ->
+                bitmaps += BitmapFactory.decodeStream(source.inputStream()) ?: return null
             }
-            val height = top.height + bottomHeight
+            val strips = bitmaps.toList()
 
-            val merged = createBitmap(width, height)
+            val width = strips.first().width
+            val heights = strips.map {
+                if (it.width == width) {
+                    it.height
+                } else {
+                    (it.height.toLong() * width / it.width).toInt().coerceAtLeast(1)
+                }
+            }
+
+            val merged = createBitmap(width, heights.sum())
             bitmaps += merged
             merged.applyCanvas {
-                drawBitmap(top, 0f, 0f, null)
-                if (sameWidth) {
-                    drawBitmap(bottom, 0f, top.height.toFloat(), null)
-                } else {
-                    drawBitmap(bottom, null, Rect(0, top.height, width, height), Paint(Paint.FILTER_BITMAP_FLAG))
+                var top = 0
+                strips.forEachIndexed { index, strip ->
+                    val bottom = top + heights[index]
+                    if (strip.width == width) {
+                        drawBitmap(strip, 0f, top.toFloat(), null)
+                    } else {
+                        drawBitmap(strip, null, Rect(0, top, width, bottom), Paint(Paint.FILTER_BITMAP_FLAG))
+                    }
+                    top = bottom
                 }
             }
 

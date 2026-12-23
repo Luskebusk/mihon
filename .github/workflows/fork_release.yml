@@ -1,0 +1,125 @@
+name: Fork release
+
+# Builds, signs and publishes a release of this fork whenever app changes land on main, or when
+# started by hand from the Actions tab. Releases are numbered automatically, for example
+# v0.20.1-luskebusk.2. The signing key is provided by repository secrets.
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - '.github/**'
+      - 'fastlane/**'
+  workflow_dispatch:
+
+# One at a time, so that two releases never get the same number
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # SHA-256 fingerprint of the release certificate. APKs signed with any other key can't be installed
+  # as an update, so they are never published.
+  CERTIFICATE_SHA256: ed33a6d251e43bbf6473b20cf17b2c6ab1cbb5a302e24ac33437fdf5ac282354
+
+jobs:
+  release:
+    if: github.repository == 'Luskebusk/mihon' && github.ref == 'refs/heads/main'
+    name: Build and publish
+    runs-on: 'ubuntu-24.04'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pick release number
+        id: release
+        run: |
+          set -euo pipefail
+
+          version="$(sed -n 's/^ *versionName = "\(.*\)"$/\1/p' app/build.gradle.kts)"
+          [[ "$version" =~ ^[0-9.]+$ ]]
+          last="$(git tag --list "v$version-luskebusk.*" | sed 's/.*\.//' | sort -n | tail -n 1)"
+          number=$((${last:-0} + 1))
+          {
+            echo "tag=v$version-luskebusk.$number"
+            echo "title=Mihon $version (Luskebusk fork) r$number"
+            echo "file=mihon-luskebusk-$version-r$number"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          java-version-file: .github/.java-version
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@3f131e8634966bd73d06cc69884922b02e6faf92 # v6.2.0
+        with:
+          cache-disabled: true
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          # Without a key the build would silently fall back to a throwaway debug key
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::The SIGNING_KEY secret is not set"
+            exit 1
+          fi
+
+          export SIGNING_STORE_FILE="$RUNNER_TEMP/release.keystore"
+          trap 'rm -f "$SIGNING_STORE_FILE"' EXIT
+          (umask 077 && printf '%s' "$SIGNING_KEY" | base64 -d > "$SIGNING_STORE_FILE")
+          unset SIGNING_KEY
+
+          ./gradlew --no-daemon assembleRelease
+
+      - name: Collect APKs
+        env:
+          FILE: ${{ steps.release.outputs.file }}
+        run: |
+          set -euo pipefail
+
+          mkdir release
+          for abi in universal arm64-v8a armeabi-v7a x86 x86_64; do
+            cp "app/build/outputs/apk/release/app-$abi-release.apk" "release/$FILE-$abi.apk"
+          done
+
+          apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          for apk in release/*.apk; do
+            certificate="$("$apksigner" verify --print-certs "$apk")"
+            if [[ "$certificate" != *"certificate SHA-256 digest: $CERTIFICATE_SHA256"* ]]; then
+              echo "::error::$apk is not signed with the release key"
+              exit 1
+            fi
+          done
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          TITLE: ${{ steps.release.outputs.title }}
+        run: |
+          gh release create "$TAG" release/*.apk \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --generate-notes

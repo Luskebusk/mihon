@@ -186,37 +186,41 @@ class PagerViewerAdapter(private val viewer: PagerViewer) : ViewPagerAdapter() {
     }
 
     /**
-     * Removes [stripPage] from the adapter after a runtime merge (online chapters).
-     * Called from the UI thread by [PagerViewer.onStripMerged] *after* the merging page's image
+     * Removes [strips] from the adapter after a runtime merge (online chapters).
+     * Called from the UI thread by [PagerViewer.onStripsMerged] *after* the merging page's image
      * has been displayed, so [notifyDataSetChanged] no longer causes a flash on the current page.
      *
-     * @return whether the page was still in the adapter.
+     * @return whether any of the pages was still in the adapter.
      */
-    fun onStripMerged(stripPage: ReaderPage): Boolean {
-        val index = items.indexOf(stripPage)
-        if (index == -1) return false
-        items.removeAt(index)
+    fun onStripsMerged(strips: List<ReaderPage>): Boolean {
+        if (!items.removeAll(strips)) return false
         notifyDataSetChanged()
         return true
     }
 
     /**
-     * Puts [stripPage] back next to [page] after stitching them failed, in case it was already
-     * left out of the adapter, so its content can still be read.
+     * Puts [strips] back next to [page] after stitching them failed, in case they were already
+     * left out of the adapter, so their content can still be read.
      */
-    fun onMergeFailed(page: ReaderPage, stripPage: ReaderPage) {
-        if (stripPage in items) return
+    fun onMergeFailed(page: ReaderPage, strips: List<ReaderPage>) {
+        val missing = strips.filter { it !in items }
+        if (missing.isEmpty()) return
         val index = items.indexOf(page)
         if (index == -1) return
-        items.add(if (viewer is R2LPagerViewer) index else index + 1, stripPage)
+        // Strips are merged in reading order, so the missing ones are the closest to the page
+        if (viewer is R2LPagerViewer) {
+            items.addAll(index, missing.asReversed())
+        } else {
+            items.addAll(index + 1, missing)
+        }
         notifyDataSetChanged()
     }
 
     /**
-     * Returns [pages] without the ones that are stitched onto the page before them (per the
+     * Returns [pages] without the ones that are stitched onto a page before them (per the
      * "Merge split pages" setting), so the ViewPager never shows them on their own.
      *
-     * Pairs are decided off the main thread by [SplitPageMerger], either while the chapter loads
+     * These are decided off the main thread by [SplitPageMerger], either while the chapter loads
      * (downloaded and local chapters) or when a page is rendered (online chapters); this only
      * reads the result.
      */
