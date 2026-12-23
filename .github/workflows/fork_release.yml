@@ -105,7 +105,8 @@ jobs:
 
           apksigner="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
           for apk in release/*.apk; do
-            if ! "$apksigner" verify --print-certs "$apk" | grep -q "certificate SHA-256 digest: $CERTIFICATE_SHA256"; then
+            certificate="$("$apksigner" verify --print-certs "$apk")"
+            if [[ "$certificate" != *"certificate SHA-256 digest: $CERTIFICATE_SHA256"* ]]; then
               echo "::error::$apk is not signed with the release key"
               exit 1
             fi
