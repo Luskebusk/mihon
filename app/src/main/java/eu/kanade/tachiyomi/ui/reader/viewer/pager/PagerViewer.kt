@@ -2,7 +2,6 @@ package eu.kanade.tachiyomi.ui.reader.viewer.pager
 
 import android.content.Context
 import android.graphics.ColorFilter
-import android.util.LruCache
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.widget.FrameLayout
@@ -34,7 +33,6 @@ import eu.kanade.tachiyomi.ui.reader.viewer.position
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import mihon.app.di.appGraph
-import okio.ByteString
 import tachiyomi.core.common.util.system.logcat
 import kotlin.math.min
 
@@ -90,13 +88,18 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     )
 
     /**
-     * Recently stitched pages (see "Merge split pages") as encoded images, so going back to one
-     * doesn't have to decode, stitch and encode its strips again. Keyed by all pages of the stitched
-     * page, as strips can be added while the chapter loads. Bounded by total byte size.
+     * Stitches split pages before they come on screen (see "Merge split pages").
      */
-    val mergedPageCache = object : LruCache<List<ReaderPage>, ByteString>(MERGED_PAGE_CACHE_BYTES) {
-        override fun sizeOf(key: List<ReaderPage>, value: ByteString): Int = value.size
+    val splitPages = SplitPagePreparer(scope) { page, strips ->
+        // The holder of the page being read removes its strips itself, once it shows them
+        if (tracker.currentPage !== page) onStripsMerged(page, strips)
     }
+
+    /**
+     * Stitched pages whose strips have yet to be removed, which waits until the pager is idle as it
+     * would make it jump otherwise.
+     */
+    private val awaitingIdleMerges = LinkedHashMap<ReaderPage, List<ReaderPage>>()
 
     /**
      * Adapter of the pager.
@@ -105,6 +108,7 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
 
     private val tracker = PagerPageTracker(activity, pagerItems, ::setChaptersInternal) { page, forward ->
         getPageHolder(page)?.onPageSelected(forward)
+        prepareSplitPages()
     }
 
     private val pagerListener = object : ViewPager.SimpleOnPageChangeListener() {
@@ -117,6 +121,11 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
 
         override fun onPageScrollStateChanged(state: Int) {
             tracker.isIdle = state == ViewPager.SCROLL_STATE_IDLE
+            if (tracker.isIdle) {
+                val merges = awaitingIdleMerges.toMap()
+                awaitingIdleMerges.clear()
+                merges.forEach { (page, strips) -> onStripsMerged(page, strips) }
+            }
         }
     }
 
@@ -247,6 +256,17 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
         pager.addOnPageChangeListener(pagerListener)
         // Manually call onPageChange to update the UI
         tracker.onPageChange(pager.currentItem)
+        // The next chapter's pages may have been added
+        prepareSplitPages()
+    }
+
+    /**
+     * Gets the split pages after the one being read ready.
+     */
+    private fun prepareSplitPages() {
+        if (!simplePaged.mergeSplitPages) return
+        val page = tracker.currentPage as? ReaderPage ?: return
+        splitPages.prepareAhead(page, pagerItems.pagesAfter(page, SPLIT_PAGES_AHEAD))
     }
 
     /**
@@ -322,10 +342,16 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     }
 
     /**
-     * Called on the UI thread once [page] is displayed stitched together with [strips]
-     * (see "Merge split pages"). Removes the now redundant [strips] from the adapter.
+     * Called on the UI thread once [page] is stitched together with [strips] (see "Merge split
+     * pages"). Removes the now redundant [strips] from the adapter.
      */
     fun onStripsMerged(page: ReaderPage, strips: List<ReaderPage>) {
+        if (!tracker.isIdle) {
+            awaitingIdleMerges[page] = strips
+            return
+        }
+        // Stitched onto an earlier page or shown separately after all while waiting
+        if (page.mergedPages.isEmpty()) return
         val wasOnStrip = adapter.items.getOrNull(pager.currentItem) in strips
         val removed = adapter.onStripsMerged(strips)
 
@@ -359,7 +385,8 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     }
 }
 
-private const val MERGED_PAGE_CACHE_BYTES = 24 * 1024 * 1024
+/** How many pages after the one being read are checked for split pages. */
+private const val SPLIT_PAGES_AHEAD = 10
 
 /**
  * Keeps [requestDisallowInterceptTouchEvent] from reaching Compose. Its interop filter cancels the

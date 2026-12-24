@@ -33,6 +33,9 @@ open class SplitPageGrouper(private val images: Images) {
         /** Whether the page consisting of [group] could still be missing strips. */
         fun canGrow(group: List<ReaderPage>): Boolean?
 
+        /** Whether [group] is likely only a part of a page. */
+        fun looksIncomplete(group: List<ReaderPage>): Boolean?
+
         /** Whether [next] continues the page consisting of [group]. */
         fun continues(group: List<ReaderPage>, next: ReaderPage): Boolean?
     }
@@ -98,6 +101,41 @@ open class SplitPageGrouper(private val images: Images) {
     }
 
     /**
+     * Finds all strips of the page that [page] is a part of, including the ones before it, waiting
+     * for images that aren't available yet. Afterwards [page] either has all its strips, or is one
+     * of another page's (see [ReaderPage.mergedInto]), as far as images could be loaded.
+     *
+     * @param onlyIfIncomplete don't wait for more images once the page looks complete. It can still
+     *        turn out to have another strip.
+     * @param load waits until a page's image is available, and returns whether it is.
+     */
+    suspend fun settle(page: ReaderPage, onlyIfIncomplete: Boolean, load: suspend (ReaderPage) -> Boolean) {
+        val pages = page.chapter.pages ?: return
+        if (page is InsertPage || page.stream == null) return
+
+        // Find the first strip, as reading can start in the middle of a page
+        var start = page.mergedInto ?: page
+        for (attempt in 1..MAX_STRIPS_BACK) {
+            val previous = pages.getOrNull(start.index - 1) ?: break
+            // Decided without this page
+            if ((previous.mergedInto ?: previous).mergeChecked) break
+            if (images.looksIncomplete(groupOf(start)) != true) break
+            if (!load(previous)) break
+            val head = previous.mergedInto ?: previous
+            if (images.continues(groupOf(head), start) != true) break
+            start = head
+        }
+
+        while (true) {
+            val pending = resolve(start).pending ?: return
+            if (onlyIfIncomplete && images.looksIncomplete(groupOf(start)) != true) return
+            if (!load(pending)) return
+        }
+    }
+
+    private fun groupOf(page: ReaderPage) = listOf(page) + page.mergedPages
+
+    /**
      * Undoes the grouping of [page] after stitching failed, so all its pages are shown separately
      * and the merge isn't attempted again.
      */
@@ -148,10 +186,17 @@ open class SplitPageGrouper(private val images: Images) {
     }
 }
 
+/** How far to look for the start of a split page. */
+private const val MAX_STRIPS_BACK = 5
+
 private object SplitPageImages : SplitPageGrouper.Images {
 
     override fun canGrow(group: List<ReaderPage>): Boolean? {
         return withSources(group) { ImageUtil.canSplitPageGrow(it) }
+    }
+
+    override fun looksIncomplete(group: List<ReaderPage>): Boolean? {
+        return withSources(group) { ImageUtil.looksLikePartialPage(it) }
     }
 
     override fun continues(group: List<ReaderPage>, next: ReaderPage): Boolean? {

@@ -39,6 +39,12 @@ object SplitPageDetector {
     }
 
     /**
+     * Whether [group] is too short to be a regular page, so it's likely to be missing strips. Double-page
+     * spreads look the same.
+     */
+    fun looksIncomplete(group: List<Float>): Boolean = canGrow(group) && group.sum() < PAGE_RATIOS.start
+
+    /**
      * The height ratio an image has to stay below to be a strip of the page starting with [head]:
      * a wide sliver after a portrait image, any landscape image after a landscape one.
      */

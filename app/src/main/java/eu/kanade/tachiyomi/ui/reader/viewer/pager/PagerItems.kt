@@ -156,6 +156,20 @@ class PagerItems(
     }
 
     /**
+     * The next [count] pages after [page] and its strips in reading order, across chapters.
+     */
+    fun pagesAfter(page: ReaderPage, count: Int): List<ReaderPage> {
+        val position = items.indexOf(page)
+        if (position == -1) return emptyList()
+        val following = if (isReversed) items.subList(0, position).asReversed() else items.drop(position + 1)
+        return following.asSequence()
+            .filterIsInstance<ReaderPage>()
+            .filter { it !is InsertPage && it !in page.mergedPages }
+            .take(count)
+            .toList()
+    }
+
+    /**
      * The page to report progress for when [page] is shown. A merged page also shows the pages stitched below it, so
      * that's the last one. Otherwise a chapter ending on a merged page would stop short of the end and never be
      * marked as read.

@@ -262,6 +262,15 @@ object ImageUtil {
     }
 
     /**
+     * Whether the images in [group] are likely only a part of a page, going by their sizes.
+     *
+     * @return null if an image could not be read.
+     */
+    fun looksLikePartialPage(group: List<BufferedSource>): Boolean? {
+        return SplitPageDetector.looksIncomplete(splitPageRatios(group) ?: return null)
+    }
+
+    /**
      * Determines whether [next] continues the page that was split into the images in [group] (the
      * "Merge split pages" feature). See [SplitPageDetector] for the rules.
      *
