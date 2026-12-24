@@ -83,4 +83,16 @@ class PagerItemsTest {
             assertEquals(all, shown(items))
         }
     }
+
+    @Test
+    fun `lists the pages after a page and its strips in reading order`() {
+        pages[0].mergedPages = listOf(pages[1])
+
+        listOf(false, true).forEach { isReversed ->
+            val items = pagerItems(isReversed)
+            assertEquals(listOf(pages[2], pages[3]), items.pagesAfter(pages[0], count = 5))
+            assertEquals(listOf(pages[2]), items.pagesAfter(pages[0], count = 1))
+            assertEquals(emptyList<ReaderPage>(), items.pagesAfter(pages[3], count = 5))
+        }
+    }
 }

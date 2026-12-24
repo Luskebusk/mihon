@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
 import okio.Buffer
 import okio.BufferedSource
@@ -175,10 +176,29 @@ class PagerPageHolder(
     private suspend fun setImage() {
         mergeJob?.cancel()
         mergeJob = null
+        if (viewer.simplePaged.mergeSplitPages && !awaitSplitPage()) return
         renderImage()
         pendingStrip?.let { strip ->
             mergeJob = scope.launch { mergeWhenReady(strip) }
         }
+    }
+
+    /**
+     * If the page looks like a part of a split one, waits until all its strips are found, so they aren't seen being
+     * put together. Gives up if they take too long to load.
+     *
+     * @return false if the page is stitched onto an earlier one, and shown there instead.
+     */
+    private suspend fun awaitSplitPage(): Boolean {
+        val isSettled = withTimeoutOrNull(INDICATOR_DELAY_MS) { viewer.splitPages.settle(page) } != null
+        if (!isSettled) {
+            initProgressIndicator()
+            progressIndicator?.show()
+            withTimeoutOrNull(MAX_STRIP_WAIT_MS) { viewer.splitPages.settle(page) }
+        }
+        val head = page.mergedInto ?: return true
+        viewer.onStripsMerged(head, head.mergedPages)
+        return false
     }
 
     /**
@@ -197,7 +217,7 @@ class PagerPageHolder(
             // Merge with the strips found while the chapter was loading, or fall back to runtime
             // detection for online chapters whose streams weren't available yet.
             val merged = if (viewer.simplePaged.mergeSplitPages && page !is InsertPage) {
-                withContext(Dispatchers.IO) { mergeWithStrips(page, buffer) }
+                withContext(Dispatchers.IO) { mergeWithStrips(page) }
             } else {
                 null
             }
@@ -256,29 +276,12 @@ class PagerPageHolder(
      *
      * Returns null if the page should not be merged (caller falls through to normal rendering).
      */
-    private fun mergeWithStrips(page: ReaderPage, imageSource: BufferedSource): BufferedSource? {
+    private suspend fun mergeWithStrips(page: ReaderPage): BufferedSource? {
         val (strips, pending) = SplitPageMerger.resolve(page)
         pendingStrip = pending
         if (strips.isEmpty()) return null
 
-        val cacheKey = listOf(page) + strips
-        viewer.mergedPageCache[cacheKey]?.let {
-            mergedStrips = strips
-            return Buffer().write(it)
-        }
-
-        val merged = try {
-            val stripSources = strips.map { strip ->
-                val stream = checkNotNull(strip.stream) { "Page ${strip.number} has no image" }
-                stream().use { Buffer().readFrom(it) }
-            }
-            // Peek so the original image is still intact if stitching fails
-            ImageUtil.mergeVertically(listOf(imageSource.peek()) + stripSources)
-        } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e) { "Failed to read split page" }
-            null
-        }
-
+        val merged = viewer.splitPages.stitch(page, strips)
         if (merged == null) {
             // Show all pages on their own instead of losing the strips' content
             SplitPageMerger.unmerge(page)
@@ -287,9 +290,8 @@ class PagerPageHolder(
             return null
         }
 
-        viewer.mergedPageCache.put(cacheKey, merged.snapshot())
         mergedStrips = strips
-        return merged
+        return Buffer().write(merged)
     }
 
     /**
@@ -367,3 +369,9 @@ class PagerPageHolder(
         errorLayout = null
     }
 }
+
+/** How long to wait for the rest of a split page before the wait is shown. */
+private const val INDICATOR_DELAY_MS = 150L
+
+/** How long to wait for the rest of a split page before showing what there is of it. */
+private const val MAX_STRIP_WAIT_MS = 8_000L
